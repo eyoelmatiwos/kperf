@@ -37,6 +37,10 @@ include $(wildcard *.d)
 all: server client units
 units: bipartite_match cpu_stat
 
+PYTHON ?= python3
+smoke: server client
+	$(PYTHON) test/smoke.py
+
 ifdef USE_CUDA
 server: LIBS += -lcuda -lcudart -L/usr/local/cuda/lib64
 endif
@@ -84,5 +88,5 @@ cpu_stat: $(CCAN_PATH)/libccan.a
 %.o: %.c | $(CCAN_CONFIG)
 	$(COMPILE.c) -MMD -o $@ $<
 
-.PHONY: all clean units ccan distclean install
+.PHONY: all clean units ccan distclean install smoke
 .DEFAULT_GOAL=all
