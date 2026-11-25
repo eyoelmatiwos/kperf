@@ -454,6 +454,34 @@ kpm_req_tls(int fd, __u32 conn_id, __u32 dir_mask, void *info, socklen_t len)
 }
 
 int
+kpm_req_udp(int fd)
+{
+	struct kpm_empty *repl;
+	int id;
+
+	id = kpm_send_empty(fd, KPM_MSG_TYPE_UDP);
+	if (id < 0) {
+		warnx("Failed to set up UDP");
+		return id;
+	}
+
+	repl = kpm_receive(fd);
+	if (!repl) {
+		warnx("Failed to set up UDP - no response");
+		return -1;
+	}
+
+	if (!kpm_good_reply(repl, KPM_MSG_TYPE_UDP, id)) {
+		warnx("Failed to set up UDP - bad reply");
+		free(repl);
+		return -1;
+	}
+
+	free(repl);
+	return 0;
+}
+
+int
 kpm_req_pacing(int fd, __u32 conn_id, __u32 max_pace)
 {
 	struct kpm_empty *repl;

@@ -49,6 +49,7 @@ static struct {
 	unsigned int resp_size;
 	unsigned int rps;
 	unsigned int warmup_ms;
+	unsigned int rr_timeout_ms;
 	unsigned int read_size;
 	unsigned int write_size;
 	unsigned int pin_off;
@@ -70,6 +71,7 @@ static struct {
 	bool iou_dst;
 	bool zerocopy_rx;
 	unsigned int iou_rx_size_mb;
+	bool udp;
 } opt = {
 	.tls_ver = TLS_1_3_VERSION,
 	.src = "localhost",
@@ -106,6 +108,8 @@ static struct {
 	.iou_dst = false,
 	.zerocopy_rx = false,
 	.iou_rx_size_mb = 64,
+	.udp = false,
+	.rr_timeout_ms = 300
 };
 
 #define dbg(fmt...) while (0) { warnx(fmt); }
@@ -214,6 +218,9 @@ static const struct opt_table opts[] = {
 		     &opt.req_size, "Request size"),
 	OPT_WITH_ARG("--resp-size <arg>", opt_set_uintval, opt_show_uintval,
 		     &opt.resp_size, "Response size"),
+	OPT_WITH_ARG("--rr-timeout-ms <ms>", opt_set_uintval, opt_show_uintval,
+		     &opt.rr_timeout_ms,
+		     "UDP closed-loop epoll RR response timeout, 0 to wait indefinitely"),
 	OPT_WITH_ARG("--warmup <ms>", opt_set_uintval, opt_show_uintval,
 		     &opt.warmup_ms,
 		     "Leave the requests of the first <ms> of the test, which run cold as it starts, out of the latencies"),
@@ -305,6 +312,7 @@ static const struct opt_table opts[] = {
 			      "Use zero copy on receive"),
 	OPT_WITH_ARG("--iou-rx-size-mb <arg>", opt_set_uintval, opt_show_uintval,
 		     &opt.iou_rx_size_mb, "Size of RX memory reserved by io_uring"),
+	OPT_EARLY_WITHOUT_ARG("--udp", opt_set_bool, &opt.udp, "Use UDP traffic"),
 	OPT_ENDTABLE
 };
 
@@ -538,13 +546,18 @@ dump_result(struct kpm_test_results *result,
 		      1000,
 		      result->res[r].rx_bytes,
 		      result->time_usec);
-	warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
-	for (r = 0; r < opt.n_conns; r++)
-		warnx("      %7u %5u %3u %6u %4u %7u %4u",
-		      result->res[r].retrans, result->res[r].reord_seen,
-		      result->res[r].rtt,
-		      result->res[r].rttvar, result->res[r].delivered_ce,
-		      result->res[r].snd_wnd, result->res[r].snd_cwnd);
+	if (opt.udp) {
+		warnx("  UDP test, TCP metrics unavailable");
+	} else {
+		warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
+		for (r = 0; r < opt.n_conns; r++)
+			warnx("      %7u %5u %3u %6u %4u %7u %4u",
+			result->res[r].retrans, result->res[r].reord_seen,
+			result->res[r].rtt,
+			result->res[r].rttvar, result->res[r].delivered_ce,
+			result->res[r].snd_wnd, result->res[r].snd_cwnd);
+	}
+	
 
 	for (r = 0; r < opt.n_conns; r++) {
 		int flow_cpu;
@@ -636,13 +649,17 @@ dump_result_machine(struct kpm_test_results *result,
 		S(tx_bytes);
 		S(reqs);
 		S(rr_sent);
-		S(retrans);
-		S(reord_seen);
-		S(rtt);
-		S(rttvar);
-		S(delivered_ce);
-		S(snd_wnd);
-		S(snd_cwnd);
+		
+		/*Leave TCP metric cells blanck if UDP was used*/
+		if (!opt.udp) {
+			S(retrans);
+			S(reord_seen);
+			S(rtt);
+			S(rttvar);
+			S(delivered_ce);
+			S(snd_wnd);
+			S(snd_cwnd);
+		}
 
 		if (opt.time_stats < 2)
 			continue;
@@ -655,10 +672,13 @@ dump_result_machine(struct kpm_test_results *result,
 #undef S
 		res.lat_max = max(res.lat_max, result->res[r].lat_max);
 	}
-	res.rtt /= opt.n_conns;
-	res.rttvar /= opt.n_conns;
-	res.snd_wnd /= opt.n_conns;
-	res.snd_cwnd /= opt.n_conns;
+	if (!opt.udp) {
+		res.rtt /= opt.n_conns;
+		res.rttvar /= opt.n_conns;
+		res.snd_wnd /= opt.n_conns;
+		res.snd_cwnd /= opt.n_conns;
+	}
+	
 	res.p25 /= opt.n_conns;
 	res.p50 /= opt.n_conns;
 	res.p90 /= opt.n_conns;
@@ -697,10 +717,14 @@ dump_result_machine(struct kpm_test_results *result,
 			printf(i ? "rx\n" : "tx,");
 		}
 	}
-
-	printf("%u,%u,%u,%u,%u,%u,%u,",
-	       res.retrans, res.reord_seen, res.delivered_ce,
-	       res.rtt, res.rttvar, res.snd_wnd, res.snd_cwnd);
+	if (opt.udp) {
+		printf(",,,,,,,");
+	} else {
+		printf("%u,%u,%u,%u,%u,%u,%u,",
+		res.retrans, res.reord_seen, res.delivered_ce,
+		res.rtt, res.rttvar, res.snd_wnd, res.snd_cwnd);
+	}
+	
 
 	/* Open loop latency is measured only by the requesting side */
 	if (opt.time_stats >= 2 && opt.rps && !local)
@@ -792,7 +816,12 @@ int main(int argc, char *argv[])
 	/* Use early parse to set default for --validate based on --devmem-rx */
 	if (!opt_early_parse(argc, argv, opt_log_stderr))
 		exit(1);
-	opt.validate = !opt.devmem_rx;
+	
+	opt.validate = !(opt.devmem_rx || opt.udp);
+	if (opt.udp) {
+		opt.read_size = KPM_DFL_UDP_OP_CHUNCK;
+		opt.write_size = KPM_DFL_UDP_OP_CHUNCK;
+	}
 
 	if (!opt_parse(&argc, argv, opt_log_stderr))
 		exit(1);
@@ -826,6 +855,10 @@ int main(int argc, char *argv[])
 	if (opt.msg_trunc && (opt.devmem_rx || opt.zerocopy_rx))
 		errx(1, "--msg-trunc and (--devmem-rx or --zerocopy-rx) are mutually exclusive");
 
+	if (opt.udp && (opt.read_size != opt.write_size)) {
+		errx(1, "--read-size must be the same as --write-size when --udp is set");
+	}
+	
 	if (opt.msg_trunc)
 		rx_mode = KPM_RX_MODE_SOCKET_TRUNC;
 	else if (opt.zerocopy_rx)
@@ -843,6 +876,10 @@ int main(int argc, char *argv[])
 
 	if (opt.rps && opt.req_size == ~0U)
 		errx(1, "--rps needs --req-size");
+
+	if (opt.rr_timeout_ms &&
+	    (!opt.udp || opt.req_size == ~0U || opt.rps || opt.iou_src))
+		errx(1, "--rr-timeout-ms requires UDP closed-loop RR with an epoll source");
 
 	addr = net_client_lookup(opt.src, opt.src_svc, AF_UNSPEC, SOCK_STREAM);
 	if (!addr)
@@ -879,6 +916,7 @@ int main(int argc, char *argv[])
 	dst_wrk_id = calloc(opt.n_conns, sizeof(*dst_wrk_id));
 	src_wrk_cpu = calloc(opt.n_conns, sizeof(*src_wrk_cpu));
 	dst_wrk_cpu = calloc(opt.n_conns, sizeof(*dst_wrk_cpu));
+
 
 	/* Main */
 	len = sizeof(conn_addr);
@@ -1013,6 +1051,17 @@ int main(int argc, char *argv[])
 			goto out_id;
 	}
 
+	if (opt.udp) {
+		if (kpm_req_udp(src)) {
+			warnx("Failed to setup source UDP traffic");
+			goto out_id;
+		}
+		if (kpm_req_udp(dst)) {
+			warnx("Failed to setup source UDP traffic");
+			goto out_id;
+		}
+	}
+
 	sz = sizeof(*test) + opt.n_conns * sizeof(test->specs[0]);
 	test = malloc(sz);
 	memset(test, 0, sz);
@@ -1033,6 +1082,7 @@ int main(int argc, char *argv[])
 			test->specs[i].arg.rr.timings = opt.time_stats;
 			test->specs[i].arg.rr.rps = opt.rps;
 			test->specs[i].arg.rr.warmup_ms = opt.warmup_ms;
+			test->specs[i].arg.rr.timeout_ms = opt.rr_timeout_ms;
 		}
 	}
 

@@ -157,6 +157,44 @@ static bool worker_rr_queue_send(struct worker_connection *conn, __u64 len)
 	return idle;
 }
 
+/* Arm when the entire request has been submitted, before zerocopy completion. */
+void worker_rr_arm_timeout(struct worker_state *self, struct worker_connection *conn)
+{
+	if (self->test && self->test->active && self->udp &&
+	    !self->opts.use_iou && conn->spec->type == KPM_TEST_TYPE_RR &&
+	    !worker_rr_open_loop(conn) && conn->spec->arg.rr.timeout_ms)
+		conn->rr.response_deadline_ns = worker_ns(time_mono()) +
+			(__u64)conn->spec->arg.rr.timeout_ms * NSEC_PER_MSEC;
+}
+
+/* Expire per-connection waits without blocking other sockets. */
+static __u64 worker_rr_timeouts(struct worker_state *self, __u64 now)
+{
+	struct worker_connection *conn, *next;
+	__u64 next_ns = ~0ULL;
+
+	list_for_each_safe(&self->connections, conn, next, connections) {
+		if (!conn->rr.response_deadline_ns)
+			continue;
+		/* Completion events will wake us; never reuse outstanding buffers. */
+		if (conn->compl_wait || conn->to_send_comp)
+			continue;
+		if (conn->rr.response_deadline_ns <= now) {
+			conn->rr.response_deadline_ns = 0;
+			conn->rr.timeouts++;
+			conn->rr.skip_latency = true;
+			conn->to_recv = 0;
+			conn->to_send = conn->spec->arg.rr.req_size;
+			if (!self->ops->kick_send(self, conn))
+				continue;
+		}
+		if (conn->rr.response_deadline_ns &&
+		    conn->rr.response_deadline_ns < next_ns)
+			next_ns = conn->rr.response_deadline_ns;
+	}
+	return next_ns;
+}
+
 /* Send the requests which are due, returns when the next one is */
 static __u64 worker_rr_tick(struct worker_state *self, __u64 now)
 {
@@ -226,6 +264,8 @@ worker_rr_response(struct worker_state *self, struct worker_connection *conn)
 
 static void worker_report_test(struct worker_state *self)
 {
+	
+
 	struct worker_connection *conn;
 	struct cpu_stat *cpu, *cpu_pct;
 	struct kpm_test_results *res;
@@ -234,6 +274,8 @@ static void worker_report_test(struct worker_state *self)
 	size_t sz;
 
 	kpm_dbg("Reporting results");
+
+	
 
 	sz = sizeof(*res) + sizeof(res->res[0]) * self->test->n_conns;
 	res = malloc(sz);
@@ -262,6 +304,7 @@ static void worker_report_test(struct worker_state *self)
 
 	i = 0;
 	list_for_each(&self->connections, conn, connections) {
+
 		struct kpm_test_result *data;
 		struct tcp_info info;
 		socklen_t info_len;
@@ -281,7 +324,7 @@ static void worker_report_test(struct worker_state *self)
 		data->type = conn->spec->type;
 
 		info_len = sizeof(conn->init_info);
-		if (getsockopt(conn->fd, IPPROTO_TCP, TCP_INFO,
+		if (!self->udp && getsockopt(conn->fd, IPPROTO_TCP, TCP_INFO,
 			       (void *)&info, &info_len) < 0) {
 			warn("Can't get TCP info");
 			goto skip_results;
@@ -291,24 +334,34 @@ static void worker_report_test(struct worker_state *self)
 		data->tx_bytes = conn->tot_sent;
 
 		if (conn->spec->type == KPM_TEST_TYPE_RR) {
+			if (conn->rr.timeouts)
+				warnx("UDP RR connection %u: %llu response timeouts",
+				      conn->id, (unsigned long long)conn->rr.timeouts);
 			data->reqs = conn->rr.reqs;
 			data->rr_sent = conn->rr.sent;
 			data->rr_inflight_max = conn->rr.inflight_max;
 		}
 
-		data->retrans	= info.tcpi_total_retrans -
+		if (!self-> udp) {
+			data->retrans	= info.tcpi_total_retrans -
 			conn->init_info.tcpi_total_retrans;
-		data->reord_seen = info.tcpi_reord_seen -
-			conn->init_info.tcpi_reord_seen;
-		data->rtt	= info.tcpi_rtt;
-		data->rttvar	= info.tcpi_rttvar;
-		data->delivered_ce = info.tcpi_delivered_ce -
-			conn->init_info.tcpi_delivered_ce;
-		data->snd_wnd	= info.tcpi_snd_wnd;
-		data->snd_cwnd	= info.tcpi_snd_cwnd;
+			data->reord_seen = info.tcpi_reord_seen -
+				conn->init_info.tcpi_reord_seen;
+			data->rtt	= info.tcpi_rtt;
+			data->rttvar	= info.tcpi_rttvar;
+			data->delivered_ce = info.tcpi_delivered_ce -
+				conn->init_info.tcpi_delivered_ce;
+			data->snd_wnd	= info.tcpi_snd_wnd;
+			data->snd_cwnd	= info.tcpi_snd_cwnd;
 
-		if (verbose > 2)
-			print_tcp_info(&info);
+			if (verbose > 2)
+				print_tcp_info(&info);
+		} else {
+			data->retrans = data->reord_seen = data->rtt =
+				data->rttvar = data->delivered_ce =
+				data->snd_wnd = data->snd_cwnd = ~0U;
+		}
+		
 
 		memcpy(data->lat_hist, conn->rr.hist, sizeof(data->lat_hist));
 		worker_report_pstats(self, conn, data);
@@ -362,6 +415,8 @@ worker_msg_test(struct worker_state *self, struct kpm_header *hdr)
 	struct kpm_test *req = (void *)hdr;
 	struct worker_connection *rr;
 	unsigned int i;
+	int sock_type;
+	socklen_t sock_len;
 
 	if (self->test) {
 		warn("Already running a test");
@@ -384,9 +439,18 @@ worker_msg_test(struct worker_state *self, struct kpm_header *hdr)
 		conn->spec = &self->test->specs[i];
 		conn->id = req->specs[i].connection_id;
 		conn->fd = fdpass_recv(self->main_sock);
+		
+		sock_len = sizeof(sock_type);
+		if (getsockopt(conn->fd, SOL_SOCKET, SO_TYPE, &sock_type, &sock_len) < 0) {
+			warn("Can't get worker connection socket type");
+			self->quit=1;
+			return;
+		}
+
+		self->udp = (sock_type == SOCK_DGRAM) ? true : false;
 
 		info_len = sizeof(conn->init_info);
-		if (getsockopt(conn->fd, IPPROTO_TCP, TCP_INFO,
+		if (!self->udp && getsockopt(conn->fd, IPPROTO_TCP, TCP_INFO,
 			       (void *)&conn->init_info, &info_len) < 0) {
 			warn("Can't get TCP info");
 			self->quit = 1;
@@ -394,7 +458,7 @@ worker_msg_test(struct worker_state *self, struct kpm_header *hdr)
 
 		if (conn->spec->type == KPM_TEST_TYPE_RR)
 			conn->rr.rps = conn->spec->arg.rr.rps;
-		if (worker_rr_open_loop(conn)) {
+		if (!self->udp && worker_rr_open_loop(conn)) {
 			int one = 1;
 
 			/* Nagle would hold requests behind unacked ones */
@@ -479,8 +543,12 @@ worker_msg_end_test(struct worker_state *self, struct kpm_header *hdr)
 
 	free(self->cpu_start);
 	self->cpu_start = NULL;
+
+	
+
 	list_for_each_safe(&self->connections, conn, next, connections)
 		worker_kill_conn(self, conn);
+
 	self->ended = 1;
 }
 
@@ -545,7 +613,13 @@ worker_send_finished(struct worker_state *self, struct worker_connection *conn)
 	if (!self->test || worker_rr_open_loop(conn))
 		return;
 
-	worker_record_rr_time(self, conn);
+	if (conn->rr.skip_latency) {
+		/* Do not record the timed-out exchange as a successful latency. */
+		self->prev_loop = time_mono();
+		conn->rr.skip_latency = false;
+	} else {
+		worker_record_rr_time(self, conn);
+	}
 
 	if (conn->spec->type != KPM_TEST_TYPE_RR)
 		warnx("Done sending for non-RR test");
@@ -577,6 +651,7 @@ worker_recv_finished(struct worker_state *self, struct worker_connection *conn)
 		return worker_rr_queue_send(conn, conn->spec->arg.rr.resp_size);
 	}
 
+	conn->rr.response_deadline_ns = 0;
 	if (self->test->active)
 		conn->to_send =	conn->spec->arg.rr.req_size;
 	else
@@ -647,6 +722,7 @@ void* worker_main(void* args)
 				worker_report_test(&self);
 			} else {
 				next = worker_rr_tick(&self, now);
+				next = min(next, worker_rr_timeouts(&self, now));
 				if (next > end)
 					next = end;
 				now = worker_ns(time_mono());

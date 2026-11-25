@@ -28,6 +28,7 @@ struct worker_state {
 	struct list_head connections;
 	const struct io_ops *ops;
 	void *io_state;
+	bool udp;
 };
 
 struct worker_connection {
@@ -55,6 +56,9 @@ struct worker_connection {
 	union {
 		struct {
 			unsigned int reqs;
+			__u64 response_deadline_ns;
+			__u64 timeouts;
+			bool skip_latency;
 			unsigned int hist[33];
 			unsigned int log_len;
 			unsigned int log_len_max;
@@ -93,6 +97,7 @@ struct io_ops {
 
 void worker_handle_proto(struct worker_state *self, struct kpm_header *hdr);
 void worker_kill_conn(struct worker_state *self, struct worker_connection *conn);
+void worker_rr_arm_timeout(struct worker_state *self, struct worker_connection *conn);
 void worker_send_finished(struct worker_state *self, struct worker_connection *conn);
 bool worker_recv_finished(struct worker_state *self, struct worker_connection *conn);
 bool worker_recv_progress(struct worker_state *self,

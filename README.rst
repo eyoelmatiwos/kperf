@@ -97,6 +97,13 @@ connections, and open loop also the target, requests sent and the max in
 flight of any connection.  Fields the side receiving requests does not
 measure in open loop are left empty.
 
+``--udp`` Conduct tests with UDP. Requires epoll sources
+
+``--rr-timeout-ms <ms>`` Wait up to the specified number of ms for each
+response before abandoning it and sending the next request.  The
+default timeout is 0 (wait indefinitely). Nonzero timeouts require
+closed-loop UDP RR and an epoll source. Outstanding zerocopy completions must still
+finish before another request can use the buffers.
 Contributing
 ------------
 

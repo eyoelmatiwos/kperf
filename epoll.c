@@ -254,8 +254,9 @@ static bool
 ep_handle_send(struct worker_state *self, struct worker_connection *conn,
 	       unsigned int events)
 {
-	/* An open loop backlog sent all at once would starve the rest */
-	unsigned int rep = worker_rr_open_loop(conn) ? 10 :
+	/* An open loop backlog sent all at once or stream udp socket would starve the rest */
+	unsigned int rep = (worker_rr_open_loop(conn) ||
+		conn->spec->type == KPM_TEST_TYPE_STREAM) ? 10 :
 		max_t(int, 10, conn->to_send / conn->write_size + 1);
 	bool msg_zerocopy = self->opts.tx_mode == KPM_TX_MODE_SOCKET_ZEROCOPY || self->opts.tx_mode == KPM_TX_MODE_DEVMEM;
 	int flags = msg_zerocopy ? MSG_ZEROCOPY : 0;
@@ -310,6 +311,7 @@ ep_handle_send(struct worker_state *self, struct worker_connection *conn,
 		}
 
 		if (!conn->to_send) {
+			worker_rr_arm_timeout(self, conn);
 			ep_send_disarm(self, conn, events);
 			if (conn->to_send_comp)
 				conn->compl_wait = true;

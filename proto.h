@@ -29,6 +29,7 @@ enum kpm_msg_type {
 	KPM_MSG_TYPE_TCP_CC,
 	KPM_MSG_TYPE_MODE,
 	KPM_MSG_TYPE_SETUP_RX_STEERING,
+	KPM_MSG_TYPE_UDP,
 	KPM_MSG_TYPE_TEST,
 	KPM_MSG_TYPE_TEST_RESULT,
 	KPM_MSG_TYPE_END_TEST,
@@ -222,6 +223,7 @@ enum kpm_test_type {
 
 #define KPM_DFL_OP_CHUNK		(1 << 16)
 #define KPM_MAX_OP_CHUNK		(1 << 27)
+#define KPM_DFL_UDP_OP_CHUNCK		1000
 
 struct kpm_test {
 	struct kpm_header hdr;
@@ -247,6 +249,8 @@ struct kpm_test {
 				 * are left out of the latencies
 				 */
 				__u32 warmup_ms;
+				/* UDP closed-loop epoll response timeout; 0 disables */
+				__u32 timeout_ms;
 			} rr;
 		} arg;
 	} specs[0];
@@ -362,6 +366,7 @@ int kpm_req_test(int fd, struct kpm_test *test, size_t size, __u32 *test_id);
 int kpm_req_end_test(int fd, __u32 test_id);
 int kpm_req_tls(int fd, __u32 conn_id, __u32 dir_mask,
 		void *info, socklen_t len);
+int kpm_req_udp(int fd);
 int kpm_req_pacing(int fd, __u32 conn_id, __u32 max_pace);
 int kpm_req_tcp_cc(int fd, __u32 conn_id, char *cc_name);
 int kpm_req_mode(int fd, struct kpm_mode *mode);

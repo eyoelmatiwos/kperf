@@ -55,6 +55,7 @@ struct session_state {
 	struct ynl_sock *psp;
 	bool validate;
 	bool iou;
+	bool udp;
 };
 
 struct connection {
@@ -190,6 +191,7 @@ static void session_new_conn(struct session_state *self, int fd)
 
 	conn->id = ++self->connection_ids;
 	conn->fd = fd;
+	conn->worker_fd = fd;
 
 	len = sizeof(conn->cpu);
 	if (getsockopt(fd, SOL_SOCKET, SO_INCOMING_CPU, &conn->cpu, &len) < 0) {
@@ -359,6 +361,7 @@ server_msg_connect(struct session_state *self, struct kpm_header *hdr)
 
 	conn->id = ++self->connection_ids;
 	conn->fd = cfd;
+	conn->worker_fd = cfd;
 
 	len = sizeof(conn->cpu);
 	if (getsockopt(cfd, SOL_SOCKET, SO_INCOMING_CPU, &conn->cpu, &len) < 0) {
@@ -649,6 +652,71 @@ err_quit:
 }
 
 static void
+server_msg_setup_udp(struct session_state *self, struct kpm_header *hdr)
+{
+	struct connection *conn;
+	struct sockaddr_in6 addr, paddr;
+	socklen_t len, plen;
+	int wfd, ret, one;
+
+	one = 1;
+
+	self->udp = true;
+	
+	
+
+	list_for_each(&self->connections, conn, connections) {
+		len = sizeof(addr);
+		plen = sizeof(paddr);
+
+		if (getsockname(conn->fd, (void *)&addr, &len)) {
+			warn("Failed to get socket type for connection socket");
+			goto err_quit;
+		}
+
+		if (getpeername(conn->fd, (void*)&paddr, &plen)) {
+			warn("Failed to get peer socket type for connection socket");
+			goto err_quit;
+		}
+
+		wfd = socket(addr.sin6_family, SOCK_DGRAM, 0);
+		if (wfd < 0) {
+			warn("Failed to open udp socket");
+			goto err_quit;
+		}
+
+		conn->worker_fd = wfd;
+
+		if (setsockopt(wfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) {
+			warn("Failed to setup UDP SO_REUSEADDR");
+			goto err_quit;
+		}
+
+		ret = bind(conn->worker_fd, (void *)&addr, len);
+		if (ret < 0) {
+			warn("Failed to bind UDP socket");
+			goto err_quit;
+		}
+
+		ret = connect(conn->worker_fd, (void *)&paddr, plen);
+		if (ret < 0) {
+			warn("failed to connect to peer UDP socket");
+			goto err_quit;
+		}
+	}
+
+	if (kpm_reply_empty(self->main_sock, hdr) < 1) {
+		warnx("UDP setup reply failed");
+		goto err_quit;
+	}
+
+	return;
+
+err_quit:
+	self->quit = 1;
+}
+
+static void
 server_msg_mode(struct session_state *self, struct kpm_header *hdr)
 {
 	struct kpm_mode *req;
@@ -925,7 +993,7 @@ bad_req:
 			 KPM_MSG_WORKER_TEST);
 		for (j = 0; j < msg->n_conns; j++) {
 			conn = session_find_connection_by_id(self, msg->specs[j].connection_id);
-			fdpass_send(wrk->fd, conn->fd);
+			fdpass_send(wrk->fd, conn->worker_fd);
 		}
 	}
 
@@ -1030,6 +1098,9 @@ static void session_handle_main_sock(struct session_state *self)
 		break;
 	case KPM_MSG_TYPE_SETUP_RX_STEERING:
 		server_msg_setup_rx_steering(self, hdr);
+		break;
+	case KPM_MSG_TYPE_UDP:
+		server_msg_setup_udp(self, hdr);
 		break;
 	case KPM_MSG_TYPE_SPAWN_WORKER:
 		server_msg_spawn_worker(self, hdr);
@@ -1173,7 +1244,10 @@ static void session_handle_accept_sock(struct session_state *self)
 
 static void server_session_loop(int fd)
 {
-	struct session_state self = { .main_sock = fd, };
+	struct session_state self = { 
+		.main_sock = fd,
+		.udp = false,
+	};
 	struct epoll_event ev = {}, events[32];
 	struct connection *conn, *next;
 	unsigned char j;
