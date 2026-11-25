@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -21,6 +22,7 @@
 
 #include "server.h"
 #include "proto_dbg.h"
+#include "signals.h"
 
 int verbose = 3;
 
@@ -45,7 +47,8 @@ static const struct opt_table opts[] = {
 			"Don't start a daemon"),
 	OPT_WITH_ARG("--pid-file <arg>", opt_set_charp, opt_show_charp,
 		     &opt.pid_file, "Set daemon identity / pid file"),
-	OPT_WITHOUT_ARG("--kill", opt_set_bool, &opt.kill, "Stop the daemon"),
+	OPT_WITHOUT_ARG("--kill", opt_set_bool, &opt.kill,
+			"Stop the daemon, and wait for its sessions to finish"),
  	OPT_WITHOUT_ARG("--verbose|-v", opt_inc_intval, &verbose,
 			"Verbose mode (can be specified more than once)"),
  	OPT_WITHOUT_ARG("--usage|--help|-h", opt_usage_and_exit,
@@ -99,12 +102,15 @@ static void server_reap_sessions(void)
 	}
 }
 
+#define KILL_TIMEOUT_SEC	60
+
 static void kill_old_daemon(void)
 {
+	bool stuck = false;
 	char buf[10];
 	ssize_t n;
 	pid_t pid;
-	int fd;
+	int fd, i;
 
 	fd = open(opt.pid_file, O_RDONLY);
 	if (fd < 0) {
@@ -123,12 +129,25 @@ static void kill_old_daemon(void)
 
 	pid = atoi(buf);
 
-	if (kill(pid, SIGKILL))
+	if (kill(pid, SIGTERM)) {
 		if (errno != ESRCH)
-			err(2, "Can't kill the old daemon");
+			err(2, "Can't stop the old daemon");
+	} else {
+		for (i = 0; i < KILL_TIMEOUT_SEC * 10; i++) {
+			if (kill(pid, 0) && errno == ESRCH)
+				break;
+			usleep(100 * 1000);
+		}
+		stuck = i == KILL_TIMEOUT_SEC * 10;
+		if (stuck)
+			kill(-pid, SIGKILL);
+	}
 
 	if (unlink(opt.pid_file))
 		err(2, "Failed to remove pid file");
+	if (stuck)
+		errx(2, "The old daemon did not stop in %d seconds",
+		     KILL_TIMEOUT_SEC);
 }
 
 static void server_daemonize(void)
@@ -202,10 +221,28 @@ static void print_listener(int *fds, int num_fds)
 	}
 }
 
+static volatile sig_atomic_t stop;
+
+static void stop_sig_handler(int sig)
+{
+	stop = 1;
+}
+
+static void server_stop_sessions(void)
+{
+	struct server_session *ses;
+
+	list_for_each(&sessions, ses, sessions)
+		kill(ses->pid, SIGTERM);
+	while (wait(NULL) > 0)
+		;
+}
+
 int main(int argc, char *argv[])
 {
 	int fds[2], i, num_fds, max_fd;
 	struct addrinfo *addr;
+	sigset_t old_sigs;
 
 	opt_register_table(opts, NULL);
 	if (!opt_parse(&argc, argv, opt_log_stderr))
@@ -235,11 +272,13 @@ int main(int argc, char *argv[])
 	max_fd = num_fds == 1 || fds[0] > fds[1] ? fds[0] : fds[1];
 
 	signal(SIGCHLD, chld_sig_handler);
+	block_term_signals(&old_sigs);
+	trap_term_signals(stop_sig_handler);
 
-	while (true) {
+	while (!stop) {
+		struct timespec ts = { .tv_sec = 1 };
 		struct sockaddr_in6 sockaddr;
 		struct server_session *ses;
-		struct timeval tv;
 		socklen_t addrlen;
 		int cfd, fd, ret;
 		fd_set rfds;
@@ -248,11 +287,10 @@ int main(int argc, char *argv[])
 		for (i = 0; i < num_fds; i++)
 			FD_SET(fds[i], &rfds);
 
-		tv.tv_sec = 1;
-		tv.tv_usec = 0;
-
-		ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+		ret = pselect(max_fd + 1, &rfds, NULL, NULL, &ts, &old_sigs);
 		if (ret < 0) {
+			if (errno == EINTR && stop)
+				break;
 			if (errno == EINTR && chld)
 				goto reap_child;
 			err(2, "Failed to select");
@@ -283,5 +321,6 @@ reap_child:
 		server_reap_sessions();
 	}
 
+	server_stop_sessions();
 	return 0;
 }

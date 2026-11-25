@@ -33,12 +33,14 @@
 #include "server.h"
 #include "devmem.h"
 #include "iou.h"
+#include "signals.h"
 
 extern unsigned char patbuf[KPM_MAX_OP_CHUNK + PATTERN_PERIOD + 1];
 
 struct session_state {
 	int main_sock;
 	int epollfd;
+	int sigfd;
 	int quit;
 	int tcp_sock;
 	enum kpm_rx_mode rx_mode;
@@ -56,6 +58,8 @@ struct session_state {
 	bool validate;
 	bool iou;
 	bool udp;
+	unsigned int zc_rx_batch;
+	unsigned int zc_rx_copybuf;
 };
 
 struct connection {
@@ -748,6 +752,8 @@ server_msg_mode(struct session_state *self, struct kpm_header *hdr)
 	self->validate = req->validate;
 	self->iou = req->iou;
 	self->iou_state.rx_size_mb = req->iou_rx_size_mb;
+	self->zc_rx_batch = req->zc_rx_batch;
+	self->zc_rx_copybuf = req->zc_rx_copybuf;
 
 	if (req->tx_mode == KPM_TX_MODE_DEVMEM) {
 		struct connection *conn;
@@ -819,6 +825,8 @@ server_msg_spawn_worker(struct session_state *self, struct kpm_header *hdr)
 	opts->iou.rx_size_mb = self->iou_state.rx_size_mb;
 	opts->iou.ifindex = self->rx_steering.ifindex;
 	opts->iou.queue_id = self->rx_steering.queue_id + self->worker_ids;
+	opts->zc_rx_batch = self->zc_rx_batch;
+	opts->zc_rx_copybuf = self->zc_rx_copybuf;
 	if (pthread_create(&wrk->thread, &attr, worker_main, opts) != 0) {
 		warnx("Failed to create worker thread");
 		free(opts);
@@ -1277,6 +1285,12 @@ static void server_session_loop(int fd)
 	if (epoll_ctl(self.epollfd, EPOLL_CTL_ADD, fd, &ev) < 0)
 		err(2, "Failed to init epoll");
 
+	self.sigfd = term_signals_fd();
+	ev.events = EPOLLIN;
+	ev.data.fd = self.sigfd;
+	if (epoll_ctl(self.epollfd, EPOLL_CTL_ADD, self.sigfd, &ev) < 0)
+		err(2, "Failed to add signalfd to epoll");
+
 	while (!self.quit) {
 		int nfds;
 
@@ -1287,7 +1301,9 @@ static void server_session_loop(int fd)
 		for (i = 0; i < nfds; i++) {
 			struct epoll_event *e = &events[i];
 
-			if (e->data.fd == self.main_sock)
+			if (e->data.fd == self.sigfd)
+				self.quit = 1;
+			else if (e->data.fd == self.main_sock)
 				session_handle_main_sock(&self);
 			else if (e->data.fd == self.tcp_sock)
 				session_handle_accept_sock(&self);
@@ -1316,6 +1332,8 @@ static void server_session_loop(int fd)
 
 static NORETURN void server_session(int fd)
 {
+	reset_term_signals();
+
 	if (!kpm_xchg_hello(fd, NULL))
 		server_session_loop(fd);
 	close(fd);

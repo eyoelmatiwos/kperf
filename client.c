@@ -70,6 +70,8 @@ static struct {
 	bool iou_src;
 	bool iou_dst;
 	bool zerocopy_rx;
+	unsigned int zc_rx_batch;
+	unsigned int zc_rx_copybuf;
 	unsigned int iou_rx_size_mb;
 	bool udp;
 } opt = {
@@ -107,6 +109,8 @@ static struct {
 	.iou_src = false,
 	.iou_dst = false,
 	.zerocopy_rx = false,
+	.zc_rx_batch = 2 << 20,
+	.zc_rx_copybuf = 16 * 1024,
 	.iou_rx_size_mb = 64,
 	.udp = false,
 };
@@ -231,7 +235,7 @@ static const struct opt_table opts[] = {
 	OPT_WITH_ARG("--write-size <arg>", opt_set_uintval, opt_show_uintval,
 		     &opt.write_size, "Buffer size for read/recv syscall"),
 	OPT_WITH_ARG("--pin-off <arg>", opt_set_uintval, opt_show_uintval,
-		     &opt.pin_off, "CPU pin offset"),
+		     &opt.pin_off, "CPU pin offset, wraps around past the last CPU"),
 	OPT_WITH_ARG("--cpu-min <arg>", opt_set_uintval, opt_show_uintval,
 		     &opt.cpu_min, "min CPU number for connection"),
 	OPT_WITH_ARG("--cpu-max <arg>", opt_set_uintval, opt_show_uintval,
@@ -308,7 +312,13 @@ static const struct opt_table opts[] = {
 	OPT_WITHOUT_ARG("--iou-dst", opt_set_bool, &opt.iou_dst,
 			"Use io_uring on destination server"),
 	OPT_EARLY_WITHOUT_ARG("--zerocopy-rx", opt_set_bool, &opt.zerocopy_rx,
-			      "Use zero copy on receive"),
+			      "Use zero copy on receive: io_uring with --iou-dst/--iou-src, else TCP_ZEROCOPY_RECEIVE"),
+	OPT_WITH_ARG("--zerocopy-rx-batch <arg>", opt_set_uintval, opt_show_uintval,
+		     &opt.zc_rx_batch,
+		     "TCP_ZEROCOPY_RECEIVE: keep up to <arg> bytes mapped, and unmap them at once, with one TLB flush; a read maps at most that much (rounded up to pages)"),
+	OPT_WITH_ARG("--zerocopy-rx-copybuf <arg>", opt_set_uintval, opt_show_uintval,
+		     &opt.zc_rx_copybuf,
+		     "TCP_ZEROCOPY_RECEIVE: copy reads which find at most <arg> bytes queued, and up to <arg> past what each read maps (rounded up to pages)"),
 	OPT_WITH_ARG("--iou-rx-size-mb <arg>", opt_set_uintval, opt_show_uintval,
 		     &opt.iou_rx_size_mb, "Size of RX memory reserved by io_uring"),
 	OPT_EARLY_WITHOUT_ARG("--udp", opt_set_bool, &opt.udp, "Use UDP traffic"),
@@ -519,9 +529,19 @@ static unsigned long long lat_us(unsigned long long lat)
 	return lat * KPM_LAT_UNIT_NS / 1000;
 }
 
+/* The side receives with TCP_ZEROCOPY_RECEIVE, rather than with io_uring.
+ * The source receives only responses.
+ */
+static bool tcp_zc_rx(bool local)
+{
+	if (!opt.zerocopy_rx || (local && opt.req_size == ~0U))
+		return false;
+	return !(local ? opt.iou_src : opt.iou_dst);
+}
+
 static void
 dump_result(struct kpm_test_results *result,
-	    struct kpm_connect_reply *conns, bool local)
+	    struct kpm_connect_reply *conns, const __u32 *wrk_cpu, bool local)
 {
 	unsigned int end = 0, i, r;
 	int start = -1;
@@ -549,6 +569,13 @@ dump_result(struct kpm_test_results *result,
 		warnx("  UDP test, TCP metrics unavailable");
 	} else {
 		warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
+		for (r = 0; tcp_zc_rx(local) && r < opt.n_conns; r++)
+		if (result->res[r].rx_bytes)
+			warnx("  Rx%7.2lf%% mapped (%llu bytes)",
+			      result->res[r].rx_mapped * 100.0 /
+			      result->res[r].rx_bytes,
+			      result->res[r].rx_mapped);
+		warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
 		for (r = 0; r < opt.n_conns; r++)
 			warnx("      %7u %5u %3u %6u %4u %7u %4u",
 			result->res[r].retrans, result->res[r].reord_seen,
@@ -557,6 +584,7 @@ dump_result(struct kpm_test_results *result,
 			result->res[r].snd_wnd, result->res[r].snd_cwnd);
 	}
 	
+	
 
 	for (r = 0; r < opt.n_conns; r++) {
 		int flow_cpu;
@@ -564,7 +592,7 @@ dump_result(struct kpm_test_results *result,
 		flow_cpu = local ? conns[r].local.cpu : conns[r].remote.cpu;
 		show_cpu_stat(opt.pin_off ? "net " : "", result, flow_cpu);
 		if (opt.pin_off)
-			show_cpu_stat("app ", result, flow_cpu + opt.pin_off);
+			show_cpu_stat("app ", result, wrk_cpu[r]);
 	}
 
 	/* The rest is RR-only */
@@ -629,8 +657,10 @@ dump_result(struct kpm_test_results *result,
 
 static void
 dump_result_machine(struct kpm_test_results *result,
-		    struct kpm_connect_reply *conns, bool local)
+		    struct kpm_connect_reply *conns, const __u32 *wrk_cpu,
+		    bool local)
 {
+	bool zc_rx = tcp_zc_rx(true) || tcp_zc_rx(false);
 	struct kpm_test_result res = {};
 	unsigned int inflight_max = 0;
 	bool rr = opt.req_size != ~0U;
@@ -646,6 +676,7 @@ dump_result_machine(struct kpm_test_results *result,
 #define S(f) res.f += result->res[r].f;
 		S(rx_bytes);
 		S(tx_bytes);
+		S(rx_mapped);
 		S(reqs);
 		S(rr_sent);
 		
@@ -694,6 +725,8 @@ dump_result_machine(struct kpm_test_results *result,
 				printf("latency,(us),,,,,,");
 			if (rr)
 				printf(opt.rps ? "rr,,,," : "rr,");
+			if (zc_rx)
+				printf("zerocopy,");
 			if (opt.n_conns < 2) {
 				printf("net,,,,");
 				if (opt.pin_off)
@@ -708,6 +741,8 @@ dump_result_machine(struct kpm_test_results *result,
 			if (rr)
 				printf(opt.rps ? "rps,target,sent,max_inflight," :
 				       "rps,");
+			if (zc_rx)
+				printf("mapped,");
 			if (opt.n_conns < 2) {
 				printf("usr,sys,idle,sirq,");
 				if (opt.pin_off)
@@ -745,6 +780,12 @@ dump_result_machine(struct kpm_test_results *result,
 			printf(",,");
 	}
 
+	/* The share of the data received which got mapped */
+	if (zc_rx && tcp_zc_rx(local) && res.rx_bytes)
+		printf("%.4f,", (double)res.rx_mapped / res.rx_bytes);
+	else if (zc_rx)
+		printf(",");
+
 	/* Dunno how to report CPU use, yet */
 	if (opt.n_conns < 2) {
 		flow_cpu = local ? conns[r].local.cpu : conns[r].remote.cpu;
@@ -754,7 +795,7 @@ dump_result_machine(struct kpm_test_results *result,
 		       cpu->idle / 10000.0, cpu->sirq / 10000.0);
 
 		if (opt.pin_off) {
-			cpu = &result->cpu_load[flow_cpu + opt.pin_off];
+			cpu = &result->cpu_load[wrk_cpu[r]];
 			printf("%.4f,%.4f,%.4f,%.4f,",
 			       cpu->user / 10000.0, cpu->system / 10000.0,
 			       cpu->idle / 10000.0, cpu->sirq / 10000.0);
@@ -805,8 +846,10 @@ int main(int argc, char *argv[])
 	socklen_t len, src_peer_len;
 	struct addrinfo *addr;
 	struct kpm_test *test;
+	bool failed = false;
 	unsigned int i;
 	int src, dst;
+	int ret = 1;
 	size_t sz;
 	bool rr;
 
@@ -879,6 +922,10 @@ int main(int argc, char *argv[])
 	if (opt.rr_timeout_ms &&
 	    (!opt.udp || opt.req_size == ~0U || opt.rps || opt.iou_src))
 		errx(1, "--rr-timeout-ms requires UDP closed-loop RR with an epoll source");
+	if (!opt.zc_rx_batch)
+		errx(1, "--zerocopy-rx-batch must be at least 1");
+	if (opt.zc_rx_copybuf > KPM_MAX_OP_CHUNK)
+		errx(1, "Max --zerocopy-rx-copybuf is %d", KPM_MAX_OP_CHUNK);
 
 	addr = net_client_lookup(opt.src, opt.src_svc, AF_UNSPEC, SOCK_STREAM);
 	if (!addr)
@@ -945,6 +992,8 @@ int main(int argc, char *argv[])
 		.validate = opt.validate,
 		.iou = opt.iou_dst,
 		.iou_rx_size_mb = opt.iou_rx_size_mb,
+		.zc_rx_batch = opt.zc_rx_batch,
+		.zc_rx_copybuf = opt.zc_rx_copybuf,
 	};
 	struct kpm_mode src_mode = {
 		.rx_mode = rx_mode == KPM_RX_MODE_DEVMEM && !rr ?
@@ -961,6 +1010,8 @@ int main(int argc, char *argv[])
 		.validate = opt.validate,
 		.iou = opt.iou_src,
 		.iou_rx_size_mb = opt.iou_rx_size_mb,
+		.zc_rx_batch = opt.zc_rx_batch,
+		.zc_rx_copybuf = opt.zc_rx_copybuf,
 	};
 	/*
 	 * Set up the final RSS contexts before creating connections so the
@@ -1036,14 +1087,16 @@ int main(int argc, char *argv[])
 		else if (opt.cpu_src_wrk != -1)
 			src_wrk_cpu[i] = opt.cpu_src_wrk;
 		else
-			src_wrk_cpu[i] = id->local.cpu + opt.pin_off;
+			src_wrk_cpu[i] = (id->local.cpu + opt.pin_off) %
+					 src_ncpus;
 
 		if (opt.xpin)
 			dst_wrk_cpu[i] = conns[!i].remote.cpu;
 		if (opt.cpu_dst_wrk != -1)
 			dst_wrk_cpu[i] = opt.cpu_dst_wrk;
 		else
-			dst_wrk_cpu[i] = id->remote.cpu + opt.pin_off;
+			dst_wrk_cpu[i] = (id->remote.cpu + opt.pin_off) %
+					 dst_ncpus;
 
 		if (spawn_worker(src, src_wrk_cpu[i], &src_wrk_id[i]) ||
 		    spawn_worker(dst, dst_wrk_cpu[i], &dst_wrk_id[i]))
@@ -1112,19 +1165,23 @@ int main(int argc, char *argv[])
 	}
 	sz = sizeof(*result) + opt.n_conns * sizeof(result->res[0]);
 	if (result->hdr.type != KPM_MSG_TYPE_TEST_RESULT ||
-	    result->hdr.len < sz)
+	    result->hdr.len < sz) {
 		warnx("Invalid result %d %d",
 		      result->hdr.type, result->hdr.len);
-	else if (opt.output_csv)
-		dump_result_machine(result, conns, true);
-	else
-		dump_result(result, conns, true);
+		failed = true;
+	} else if (opt.output_csv) {
+		dump_result_machine(result, conns, src_wrk_cpu, true);
+	} else {
+		dump_result(result, conns, src_wrk_cpu, true);
+	}
 	free(result);
 
 	/* Stop the test on both ends */
 	if (kpm_req_end_test(src, src_tst_id) ||
-	    kpm_req_end_test(dst, dst_tst_id))
+	    kpm_req_end_test(dst, dst_tst_id)) {
 		warnx("Failed to stop test");
+		failed = true;
+	}
 
 	/* Destination worker is done */
 	result = kpm_receive(dst);
@@ -1133,15 +1190,18 @@ int main(int argc, char *argv[])
 		goto out_id;
 	}
 	if (result->hdr.type != KPM_MSG_TYPE_TEST_RESULT ||
-	    result->hdr.len < sizeof(*result) + sizeof(result->res[0]))
+	    result->hdr.len < sizeof(*result) + sizeof(result->res[0])) {
 		warnx("Invalid result %d %d",
 		      result->hdr.type, result->hdr.len);
-	else if (opt.output_csv)
-		dump_result_machine(result, conns, false);
-	else
-		dump_result(result, conns, false);
+		failed = true;
+	} else if (opt.output_csv) {
+		dump_result_machine(result, conns, dst_wrk_cpu, false);
+	} else {
+		dump_result(result, conns, dst_wrk_cpu, false);
+	}
 	free(result);
 
+	ret = failed;
 out_id:
 	free(conns);
 out:
@@ -1153,5 +1213,5 @@ out:
 	free(src_wrk_cpu);
 	free(dst_wrk_cpu);
 
-	return 0;
+	return ret;
 }
