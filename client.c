@@ -109,7 +109,6 @@ static struct {
 	.zerocopy_rx = false,
 	.iou_rx_size_mb = 64,
 	.udp = false,
-	.rr_timeout_ms = 300
 };
 
 #define dbg(fmt...) while (0) { warnx(fmt); }
@@ -817,7 +816,7 @@ int main(int argc, char *argv[])
 	if (!opt_early_parse(argc, argv, opt_log_stderr))
 		exit(1);
 	
-	opt.validate = !(opt.devmem_rx || opt.udp);
+	opt.validate = !opt.devmem_rx;
 	if (opt.udp) {
 		opt.read_size = KPM_DFL_UDP_OP_CHUNCK;
 		opt.write_size = KPM_DFL_UDP_OP_CHUNCK;
