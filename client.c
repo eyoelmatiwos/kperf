@@ -568,7 +568,6 @@ dump_result(struct kpm_test_results *result,
 	if (opt.udp) {
 		warnx("  UDP test, TCP metrics unavailable");
 	} else {
-		warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
 		for (r = 0; tcp_zc_rx(local) && r < opt.n_conns; r++)
 		if (result->res[r].rx_bytes)
 			warnx("  Rx%7.2lf%% mapped (%llu bytes)",
