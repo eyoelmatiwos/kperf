@@ -565,23 +565,20 @@ dump_result(struct kpm_test_results *result,
 		      1000,
 		      result->res[r].rx_bytes,
 		      result->time_usec);
-	if (opt.udp) {
-		warnx("  UDP test, TCP metrics unavailable");
-	} else {
-		for (r = 0; tcp_zc_rx(local) && r < opt.n_conns; r++)
+	
+	for (r = 0; tcp_zc_rx(local) && r < opt.n_conns; r++)
 		if (result->res[r].rx_bytes)
 			warnx("  Rx%7.2lf%% mapped (%llu bytes)",
-			      result->res[r].rx_mapped * 100.0 /
-			      result->res[r].rx_bytes,
-			      result->res[r].rx_mapped);
-		warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
-		for (r = 0; r < opt.n_conns; r++)
-			warnx("      %7u %5u %3u %6u %4u %7u %4u",
+				result->res[r].rx_mapped * 100.0 /
+				result->res[r].rx_bytes,
+				result->res[r].rx_mapped);
+	warnx("  TCP retrans reord rtt rttvar d_ce snd_wnd cwnd");
+	for (r = 0; r < opt.n_conns; r++)
+		warnx("      %7u %5u %3u %6u %4u %7u %4u",
 			result->res[r].retrans, result->res[r].reord_seen,
 			result->res[r].rtt,
 			result->res[r].rttvar, result->res[r].delivered_ce,
 			result->res[r].snd_wnd, result->res[r].snd_cwnd);
-	}
 	
 	
 
@@ -678,18 +675,13 @@ dump_result_machine(struct kpm_test_results *result,
 		S(rx_mapped);
 		S(reqs);
 		S(rr_sent);
-		
-		/*Leave TCP metric cells blanck if UDP was used*/
-		if (!opt.udp) {
-			S(retrans);
-			S(reord_seen);
-			S(rtt);
-			S(rttvar);
-			S(delivered_ce);
-			S(snd_wnd);
-			S(snd_cwnd);
-		}
-
+		S(retrans);
+		S(reord_seen);
+		S(rtt);
+		S(rttvar);
+		S(delivered_ce);
+		S(snd_wnd);
+		S(snd_cwnd);
 		if (opt.time_stats < 2)
 			continue;
 		S(p25);
@@ -701,13 +693,11 @@ dump_result_machine(struct kpm_test_results *result,
 #undef S
 		res.lat_max = max(res.lat_max, result->res[r].lat_max);
 	}
-	if (!opt.udp) {
-		res.rtt /= opt.n_conns;
-		res.rttvar /= opt.n_conns;
-		res.snd_wnd /= opt.n_conns;
-		res.snd_cwnd /= opt.n_conns;
-	}
-	
+
+	res.rtt /= opt.n_conns;
+	res.rttvar /= opt.n_conns;
+	res.snd_wnd /= opt.n_conns;
+	res.snd_cwnd /= opt.n_conns;
 	res.p25 /= opt.n_conns;
 	res.p50 /= opt.n_conns;
 	res.p90 /= opt.n_conns;
@@ -750,14 +740,9 @@ dump_result_machine(struct kpm_test_results *result,
 			printf(i ? "rx\n" : "tx,");
 		}
 	}
-	if (opt.udp) {
-		printf(",,,,,,,");
-	} else {
-		printf("%u,%u,%u,%u,%u,%u,%u,",
+	printf("%u,%u,%u,%u,%u,%u,%u,",
 		res.retrans, res.reord_seen, res.delivered_ce,
 		res.rtt, res.rttvar, res.snd_wnd, res.snd_cwnd);
-	}
-	
 
 	/* Open loop latency is measured only by the requesting side */
 	if (opt.time_stats >= 2 && opt.rps && !local)

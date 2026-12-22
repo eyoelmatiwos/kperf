@@ -357,12 +357,7 @@ static void worker_report_test(struct worker_state *self)
 
 			if (verbose > 2)
 				print_tcp_info(&info);
-		} else {
-			data->retrans = data->reord_seen = data->rtt =
-				data->rttvar = data->delivered_ce =
-				data->snd_wnd = data->snd_cwnd = ~0U;
 		}
-		
 
 		memcpy(data->lat_hist, conn->rr.hist, sizeof(data->lat_hist));
 		worker_report_pstats(self, conn, data);
